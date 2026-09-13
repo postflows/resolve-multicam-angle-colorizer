@@ -11,29 +11,44 @@
     Colorize multicam timeline clips based on detected camera/angle index from clip names.
     Supports both video and audio tracks from multicam sources.
 
-    Modes:
-    - Automatic: Automatically assigns colors to first 10 angles using default color palette.
-    - Manual: Shows list of found angles (up to 10 visible) with ComboBoxes for selecting colors.
-      If more than 10 angles found, shows 10 rows and user can select any angle from dropdown.
-      Supports "Bypass" option to skip coloring specific angles.
-    - Individual: Quick mode for coloring a single angle. One ComboBox for angle selection,
-      one for color. Useful when you need to color just one specific angle.
+    UI:
+    - Lists detected angles (up to 10 visible rows) with a checkbox, angle ComboBox, and color ComboBox.
+    - Checked angles are colorized; unchecked angles are skipped.
+    - Default: all found angles checked, unique colors from the palette (same as former Automatic).
+    - Uncheck some angles to color only the selected ones (covers former Manual / Individual).
+    - If more than 10 angles are found, pick any angle from the dropdown on a visible row.
 
     Features:
-    - Automatically detects angles from clip names:
-      * Standard patterns: "Angle 1", "Cam2", "A3", etc.
-      * Compound-based multicam: "Multicam - Video 1", "MULTICAM - Video 2", etc.
-      * Simple video tracks: "Video 1", "Video 2", etc.
-    - Works with both video and audio tracks
-    - Dynamic UI that adapts to number of found angles
+    - Automatically detects angles from clip names using a layered strategy:
+      * "<Multicam clip name> - <Angle name>" - the naming Resolve produces
+        when angle naming mode is Angle/Camera/Clip/File. Everything after
+        the first " - " is used as the angle name candidate, whatever it
+        happens to be ("Angle 2", "Cam Left", "Drone", position/operator
+        names, etc). Falls back to the whole clip name when there's no
+        " - " separator (plain per-track naming: "Cam2", "Wide").
+      * If that candidate text contains a known numbered keyword (Angle N,
+        Cam N, Video N, Audio N, AN), the NUMBER becomes the grouping key -
+        so "Angle 2", "Cam 2" and "Audio 2" are recognized as the same
+        angle even though the wording differs. Otherwise the candidate
+        text itself (case-insensitive) is the grouping key, which is what
+        makes arbitrary/positional names ("Wide", "Close", "Stage Left")
+        work alongside numbered ones on the same timeline.
+    - Works with both video and audio tracks, merged into a single list.
+      A fixed audio track that doesn't switch angle in sync with video
+      (e.g. one continuous mix from a single camera) still lines up with
+      the matching video angle when they share a camera/angle number.
+    - Dynamic UI that adapts to number of found angles, showing the
+      actual detected angle names (not just "Angle N").
     - Supports up to 16 Resolve clip colors
 
     Author: Sergey Knyazkov (sergey.kniazkov@gmail.com)
-    Version: 1.0
+    Version: 1.3
 
     Notes:
     - This script runs inside DaVinci Resolve (Lua).
-    - Clip names should contain angle hints like "Angle 1", "Cam2", "A3", etc.
+    - Non-numbered angle names are grouped by exact trimmed text (case-
+      insensitive); clips named e.g. "Wide_01" and "Wide_02" are treated
+      as different angles unless they share the exact same name.
 ]]
 
 
@@ -91,49 +106,87 @@ local DEFAULT_ANGLE_COLORS = {
 -- Angle detection based on clip name
 ----------------------------------------------------------------------
 
-local function detectAngleFromName(name)
+local function trim(s)
+    return (s:gsub("^%s+", ""):gsub("%s+$", ""))
+end
+
+-- Extracts the "raw" angle name from a clip name, using a layered
+-- strategy so the script works regardless of naming convention:
+--
+-- Tier 1 - "<Multicam clip name> - <Angle name>"
+--   This is how DaVinci Resolve names cut multicam angles once the
+--   angle naming mode is set to Angle/Camera/Clip/File: the multicam
+--   clip's own name, then " - ", then the original angle's name -
+--   whatever that happens to be ("Angle 2", "Cam Left", "Drone",
+--   the operator's name, etc). We split on the FIRST " - " and take
+--   everything after it verbatim, so no assumption about the angle
+--   name's content (digits or not) is needed.
+--
+-- Tier 2 - fallback: the whole clip name, trimmed. Used when there's
+--   no " - " separator at all (plain per-track naming, standalone
+--   clips: "Cam2", "Wide", "Video 1", etc).
+local function extractRawAngleName(name)
     if not name or name == "" then
         return nil
     end
 
-    local lower = string.lower(name)
+    local afterDash = name:match("^.-%s%-%s(.+)$")
+    if afterDash and trim(afterDash) ~= "" then
+        return trim(afterDash)
+    end
 
-    -- Common patterns:
-    -- "Angle 1", "Angle_2", "Angle-3"
+    local whole = trim(name)
+    if whole ~= "" then
+        return whole
+    end
+    return nil
+end
+
+-- If the candidate angle text contains one of the common numbered
+-- keywords ("Angle 2", "Cam2", "Video 3", "Audio 3", "A4"...), returns
+-- that number. This is what lets a fixed audio track named e.g.
+-- "Audio 3" be recognized as the SAME angle as a video cut named
+-- "Angle 3" or "Cam 3" - they share a camera/angle number even though
+-- the wording differs, which is the common case when audio doesn't
+-- switch angle in sync with video.
+local function extractNumericToken(candidate)
+    local lower = string.lower(candidate)
     local n = lower:match("angle[%s%-%_]*(%d+)")
+    if not n then n = lower:match("cam[%s%-%_]*(%d+)") end
+    if not n then n = lower:match("video[%s%-%_]*(%d+)") end
+    if not n then n = lower:match("audio[%s%-%_]*(%d+)") end
     if not n then
-        -- "Cam 1", "Camera2", "Cam-3"
-        n = lower:match("cam[%s%-%_]*(%d+)")
-    end
-    if not n then
-        -- "Multicam - Video 1", "MULTICAM - Video 2", "Multicam...Video 3"
-        -- This pattern appears when multicam is created from compound clips
-        n = lower:match("multicam[%s%-%_%.]-%s*video[%s%-%_]*(%d+)")
-    end
-    if not n then
-        -- "Video 1", "Video 2", "Video_3", "Video-4"
-        -- Simple video track naming
-        n = lower:match("video[%s%-%_]*(%d+)")
-    end
-    if not n then
-        -- "Multicam File Name - Audio 1", "Multicam File Name - Audio 2", "Audio_3", "Audio-4"
-        -- Audio track naming (multicam clip or standalone)
-        n = lower:match("audio[%s%-%_]*(%d+)")
-    end
-    if not n then
-        -- "A1", "_A2", "-A3" (avoid catching part of a longer word)
         n = lower:match("[_%-%s]a(%d+)")
         if not n then
-            -- At start of name: "A1 Some text"
             n = lower:match("^a(%d+)")
         end
     end
-
-    local idx = tonumber(n)
-    if idx and idx >= 1 then
-        return idx
+    if n then
+        return tonumber(n)
     end
     return nil
+end
+
+-- Canonical grouping key for a candidate angle text: "#N" when a known
+-- numbered keyword is found (unifying Angle/Cam/Video/Audio N regardless
+-- of wording), otherwise the lower-cased candidate text itself.
+local function keyForCandidate(candidate)
+    local num = extractNumericToken(candidate)
+    if num then
+        return "#" .. tostring(num)
+    end
+    return string.lower(candidate)
+end
+
+-- Returns (key, display) for a clip name, or nil if nothing detected.
+-- `key` is used for grouping/matching (numeric-unified where possible).
+-- `display` preserves the original candidate text for the UI.
+local function detectAngle(name)
+    local candidate = extractRawAngleName(name)
+    if not candidate then
+        return nil, nil
+    end
+    return keyForCandidate(candidate), candidate
 end
 
 ----------------------------------------------------------------------
@@ -141,8 +194,9 @@ end
 ----------------------------------------------------------------------
 
 local function collectAnglesOnTimeline()
-    local anglesFound = {}
-    
+    local anglesFound = {}     -- key -> true
+    local displayNames = {}    -- key -> display text (first one seen wins)
+
     -- Scan both video and audio tracks
     for _, trackType in ipairs({"video", "audio"}) do
         local trackCount = timeline:GetTrackCount(trackType)
@@ -152,37 +206,76 @@ local function collectAnglesOnTimeline()
             if clips then
                 for _, clip in ipairs(clips) do
                     local name = clip:GetName()
-                    local angle = detectAngleFromName(name)
-                    if angle then
-                        anglesFound[angle] = true
+                    local key, display = detectAngle(name)
+                    if key then
+                        anglesFound[key] = true
+                        if not displayNames[key] then
+                            displayNames[key] = display
+                        end
                     end
                 end
             end
         end
     end
 
-    return anglesFound
+    return anglesFound, displayNames
 end
 
--- Get sorted list of found angles
-local function getFoundAnglesList()
-    local anglesFound = collectAnglesOnTimeline()
-    local anglesList = {}
-    for angle, _ in pairs(anglesFound) do
-        table.insert(anglesList, angle)
+-- Natural-ish sort key: if the angle key ends or starts with a number,
+-- sort by that number first ("angle 2" before "angle 10"), otherwise
+-- fall back to plain alphabetical order.
+local function naturalSortNumber(key)
+    local hashNum = key:match("^#(%d+)$")
+    if hashNum then
+        return tonumber(hashNum)
     end
-    table.sort(anglesList)
-    return anglesList
+    local n = key:match("(%d+)%s*$") or key:match("^%s*(%d+)")
+    return tonumber(n)
+end
+
+-- Get sorted list of found angle keys, plus their display names.
+local function getFoundAnglesList()
+    local anglesFound, displayNames = collectAnglesOnTimeline()
+    local anglesList = {}
+    for key, _ in pairs(anglesFound) do
+        table.insert(anglesList, key)
+    end
+    table.sort(anglesList, function(a, b)
+        local an, bn = naturalSortNumber(a), naturalSortNumber(b)
+        if an and bn and an ~= bn then
+            return an < bn
+        elseif an and not bn then
+            return true
+        elseif bn and not an then
+            return false
+        else
+            return a < b
+        end
+    end)
+    return anglesList, displayNames
+end
+
+-- Placeholder keys/display names used when nothing was detected on the
+-- timeline yet (e.g. window just opened, or no matching clips found).
+local function buildPlaceholderAngles()
+    local keys, displayNames = {}, {}
+    for i = 1, MAX_DISPLAYED_ANGLES do
+        local key = string.format("angle %d", i)
+        table.insert(keys, key)
+        displayNames[key] = string.format("Angle %d", i)
+    end
+    return keys, displayNames
 end
 
 -- Build automatic color map for found angles without repeats (until ALL_COLORS is exhausted)
+-- Preferred colors (DEFAULT_ANGLE_COLORS) are assigned by POSITION in the
+-- sorted found-angles list (1st detected angle, 2nd, ...), since angles
+-- are now arbitrary strings rather than the numeric index they used to be.
 local function buildAutomaticAngleColorMap()
-    local foundAngles = getFoundAnglesList()
+    local foundAngles, displayNames = getFoundAnglesList()
     debugPrint("buildAutomaticAngleColorMap: foundAngles count =", #foundAngles)
     if #foundAngles == 0 then
-        for i = 1, MAX_DISPLAYED_ANGLES do
-            table.insert(foundAngles, i)
-        end
+        foundAngles, displayNames = buildPlaceholderAngles()
     end
 
     local map = {}
@@ -204,8 +297,8 @@ local function buildAutomaticAngleColorMap()
         return c
     end
 
-    for _, angle in ipairs(foundAngles) do
-        local preferred = DEFAULT_ANGLE_COLORS[angle]
+    for i, angle in ipairs(foundAngles) do
+        local preferred = DEFAULT_ANGLE_COLORS[i]
         local chosen = nil
 
         if preferred and not used[preferred] then
@@ -219,56 +312,32 @@ local function buildAutomaticAngleColorMap()
     end
 
     debugPrint("buildAutomaticAngleColorMap: returning map with", #foundAngles, "angles")
-    return map
+    return map, displayNames
 end
 
+-- Reads the UI rows and builds { angleKey -> colorName }. angleKey is the
+-- lower-cased combo box text, matching the key produced by detectAngle().
 local function buildAngleColorMapFromUI(itm)
     local map = {}
-    local mode = itm.ModeCombo.CurrentText
-    debugPrint("buildAngleColorMapFromUI: mode =", mode)
-    
-    if mode == "Individual" then
-        -- Individual mode: single angle selection
-        local angleCombo = itm.IndividualAngleCombo
-        local colorCombo = itm.IndividualColorCombo
-        
-        if angleCombo and colorCombo then
+
+    for rowIndex = 1, MAX_DISPLAYED_ANGLES do
+        local row = itm["AngleRow" .. rowIndex]
+        local enableBox = itm["AngleEnable" .. rowIndex]
+        local angleCombo = itm["AngleNumber" .. rowIndex]
+        local colorCombo = itm["AngleColor" .. rowIndex]
+
+        if row and not row.Hidden and enableBox and enableBox.Checked and angleCombo and colorCombo then
             local selectedAngle = angleCombo.CurrentText
             local selectedColor = colorCombo.CurrentText
-            
-            if selectedAngle and selectedAngle ~= "Bypass" and selectedColor and selectedColor ~= "" then
-                -- Parse angle number from "Angle X" format
-                local angleNum = tonumber(selectedAngle:match("Angle (%d+)"))
-                if angleNum then
-                    map[angleNum] = selectedColor
-                end
+
+            if selectedAngle and selectedAngle ~= "" and selectedColor and selectedColor ~= "" then
+                local angleKey = keyForCandidate(trim(selectedAngle))
+                map[angleKey] = selectedColor
             end
         end
-    elseif mode == "Manual" then
-        -- Manual mode: read from multiple UI ComboBoxes
-        for rowIndex = 1, MAX_DISPLAYED_ANGLES do
-            local angleNumCombo = itm["AngleNumber" .. rowIndex]
-            local colorCombo = itm["AngleColor" .. rowIndex]
-            
-            if angleNumCombo and colorCombo then
-                local selectedAngle = angleNumCombo.CurrentText
-                local selectedColor = colorCombo.CurrentText
-                
-                -- Skip if "Bypass" is selected for angle number or color is empty
-                if selectedAngle and selectedAngle ~= "Bypass" and selectedColor and selectedColor ~= "" then
-                    -- Parse angle number from "Angle X" format
-                    local angleNum = tonumber(selectedAngle:match("Angle (%d+)"))
-                    if angleNum then
-                        map[angleNum] = selectedColor
-                    end
-                end
-            end
-        end
-    else
-        -- Automatic mode: assign unique colors for all found angles (until ALL_COLORS is exhausted)
-        map = buildAutomaticAngleColorMap()
     end
-    
+
+    debugPrint("buildAngleColorMapFromUI: mapped angles")
     return map
 end
 
@@ -304,7 +373,7 @@ local function dumpAngleColorMapToConsole(angleColorMap)
 
     print("[Info] Angle -> Color mapping:")
     for _, angle in ipairs(angles) do
-        print(string.format("[Info]   Angle %d -> %s", angle, tostring(angleColorMap[angle])))
+        print(string.format("[Info]   %s -> %s", tostring(angle), tostring(angleColorMap[angle])))
     end
 
     local hasDuplicates = false
@@ -323,7 +392,7 @@ local function dumpAngleColorMapToConsole(angleColorMap)
     if #angles > #ALL_COLORS then
         print(string.format("[Warning] %d angles detected but only %d colors available; repeats are unavoidable.", #angles, #ALL_COLORS))
     elseif hasDuplicates then
-        print("[Warning] Duplicate colors detected; consider switching to Manual mode.")
+        print("[Warning] Duplicate colors detected; pick different colors or uncheck extra angles.")
     end
 
     print(string.format("[Info] %d angles mapped using %d unique colors.", #angles, uniqueColorCount))
@@ -332,6 +401,19 @@ end
 local function applyColors(angleColorMap, statusLabel)
     if not angleColorMap then
         print("[Error] angleColorMap is nil")
+        return
+    end
+
+    local mappedCount = 0
+    for _, _ in pairs(angleColorMap) do
+        mappedCount = mappedCount + 1
+    end
+    if mappedCount == 0 then
+        local msg = "No angles selected. Check at least one angle."
+        print("[Warning]", msg)
+        if statusLabel then
+            statusLabel.Text = msg
+        end
         return
     end
 
@@ -348,9 +430,9 @@ local function applyColors(angleColorMap, statusLabel)
             if clips then
                 for _, clip in ipairs(clips) do
                     local name = clip:GetName()
-                    local angle = detectAngleFromName(name)
-                    if angle and angleColorMap[angle] then
-                    local ok = clip:SetClipColor(angleColorMap[angle])
+                    local angleKey = detectAngle(name)
+                    if angleKey and angleColorMap[angleKey] then
+                    local ok = clip:SetClipColor(angleColorMap[angleKey])
                     if ok then
                         coloredCount = coloredCount + 1
                     end
@@ -403,6 +485,29 @@ local PRIMARY_ACTION_BUTTON_STYLE = [[
     }
 ]]
 
+local CHECKBOX_STYLE = [[
+    QCheckBox {
+        spacing: 2px;
+        color: ]] .. TEXT_COLOR .. [[;
+        font-size: 10px;
+    }
+    QCheckBox::indicator {
+        width: 12px;
+        height: 12px;
+        border: 1px solid ]] .. BORDER_COLOR .. [[;
+    }
+    QCheckBox::indicator:checked {
+        background-color: ]] .. PRIMARY_COLOR .. [[;
+    }
+    QCheckBox:disabled {
+        color: #808080;
+    }
+    QCheckBox::indicator:disabled {
+        -- border: 1px solid #5a5a5a;
+        background-color: #2a2a2a;
+    }
+]]
+
 local COMBOBOX_STYLE = [[
     QComboBox {
         border: 1px solid ]] .. BORDER_COLOR .. [[;
@@ -430,7 +535,7 @@ local SECTION_HEADER_STYLE = [[
 local STATUS_LABEL_STYLE = [[
     QLabel {
         color: #c0c0c0;
-        font-size: 13px;
+        font-size: 11px;
         font-weight: bold;
         padding: 5px 0;
     }
@@ -445,338 +550,168 @@ local ANGLE_GROUP_STYLE = [[
 ]]
 
 -- Initial window size and centered position
-local WINDOW_W, WINDOW_H = 400, 200
+local WINDOW_W, WINDOW_H = 420, 170
 local fusionApp = fusion or fu
 local screenW = fusionApp and fusionApp.GetPrefs and fusionApp:GetPrefs("Global.Main.RootWidth") or 1920
 local screenH = fusionApp and fusionApp.GetPrefs and fusionApp:GetPrefs("Global.Main.RootHeight") or 1080
 local WIN_X = math.max(0, math.floor((screenW - WINDOW_W) / 2))
 local WIN_Y = math.max(0, math.floor((screenH - WINDOW_H) / 2))
 
+local function makeAngleRow(rowIndex)
+    return ui:HGroup{
+        ID = "AngleRow" .. rowIndex,
+        Spacing = 8,
+        StyleSheet = ANGLE_GROUP_STYLE,
+        ui:CheckBox{
+            ID = "AngleEnable" .. rowIndex,
+            Text = "",
+            Checked = true,
+            Weight = 0.0,
+            MinimumSize = {24, 24},
+            StyleSheet = CHECKBOX_STYLE,
+        },
+        ui:ComboBox{
+            ID = "AngleNumber" .. rowIndex,
+            StyleSheet = COMBOBOX_STYLE,
+            Weight = 0.4,
+        },
+        ui:ComboBox{
+            ID = "AngleColor" .. rowIndex,
+            StyleSheet = COMBOBOX_STYLE,
+            Weight = 0.6,
+        },
+    }
+end
+
 local win = disp:AddWindow({
     ID = 'MulticamColorWin',
     WindowTitle = 'Multicam Angle Colorizer',
     Geometry = { WIN_X, WIN_Y, WINDOW_W, WINDOW_H },
     Spacing = 10,
-    MinimumSize = {400, 200},
+    MinimumSize = {420, 170},
 
     ui:VGroup{
         ID = 'root',
-        -- Mode selection
-        ui:Label{ Text = "Mode", StyleSheet = SECTION_HEADER_STYLE },
-        ui:ComboBox{
-            ID = "ModeCombo",
-            Weight = 1,
-            StyleSheet = COMBOBOX_STYLE,
-        },
-        
-        ui:VGap(8),
-        
-        -- Individual mode (single angle selection)
-        ui:VGroup{
-            ID = "IndividualGroup",
-            Hidden = true,
-            Spacing = 5,
-            Weight = 1.0,
-            ui:HGroup{
-                Spacing = 10,
-                StyleSheet = ANGLE_GROUP_STYLE,
-                ui:ComboBox{
-                    ID = "IndividualAngleCombo",
-                    StyleSheet = COMBOBOX_STYLE,
-                    Weight = 0.4,
-                },
-                ui:ComboBox{
-                    ID = "IndividualColorCombo",
-                    StyleSheet = COMBOBOX_STYLE,
-                    Weight = 0.6,
-                }
-            },
-        },
-        
-        -- Manual mode (multiple angles)
         ui:VGroup{
             ID = "AngleGroup",
-            Hidden = true,
             Spacing = 5,
             Weight = 1.0,
-            -- Angle rows (up to MAX_DISPLAYED_ANGLES angles)
             ui:VGroup{
                 ID = "AngleRowsContainer",
                 Spacing = 5,
                 Weight = 1.0,
-                -- Angle 1
-                ui:HGroup{
-                    ID = "AngleRow1",
-                    Spacing = 10,
-                    StyleSheet = ANGLE_GROUP_STYLE,
-                    ui:ComboBox{
-                        ID = "AngleNumber1",
-                        StyleSheet = COMBOBOX_STYLE,
-                        Weight = 0.4,
-                    },
-                    ui:ComboBox{
-                        ID = "AngleColor1",
-                        StyleSheet = COMBOBOX_STYLE,
-                        Weight = 0.6,
-                    }
-                },
-                -- Angle 2
-                ui:HGroup{
-                    ID = "AngleRow2",
-                    Spacing = 10,
-                    StyleSheet = ANGLE_GROUP_STYLE,
-                    ui:ComboBox{
-                        ID = "AngleNumber2",
-                        StyleSheet = COMBOBOX_STYLE,
-                        Weight = 0.4,
-                    },
-                    ui:ComboBox{
-                        ID = "AngleColor2",
-                        StyleSheet = COMBOBOX_STYLE,
-                        Weight = 0.6,
-                    }
-                },
-                -- Angle 3
-                ui:HGroup{
-                    ID = "AngleRow3",
-                    Spacing = 10,
-                    StyleSheet = ANGLE_GROUP_STYLE,
-                    ui:ComboBox{
-                        ID = "AngleNumber3",
-                        StyleSheet = COMBOBOX_STYLE,
-                        Weight = 0.4,
-                    },
-                    ui:ComboBox{
-                        ID = "AngleColor3",
-                        StyleSheet = COMBOBOX_STYLE,
-                        Weight = 0.6,
-                    }
-                },
-                -- Angle 4
-                ui:HGroup{
-                    ID = "AngleRow4",
-                    Spacing = 10,
-                    StyleSheet = ANGLE_GROUP_STYLE,
-                    ui:ComboBox{
-                        ID = "AngleNumber4",
-                        StyleSheet = COMBOBOX_STYLE,
-                        Weight = 0.4,
-                    },
-                    ui:ComboBox{
-                        ID = "AngleColor4",
-                        StyleSheet = COMBOBOX_STYLE,
-                        Weight = 0.6,
-                    }
-                },
-                -- Angle 5
-                ui:HGroup{
-                    ID = "AngleRow5",
-                    Spacing = 10,
-                    StyleSheet = ANGLE_GROUP_STYLE,
-                    ui:ComboBox{
-                        ID = "AngleNumber5",
-                        StyleSheet = COMBOBOX_STYLE,
-                        Weight = 0.4,
-                    },
-                    ui:ComboBox{
-                        ID = "AngleColor5",
-                        StyleSheet = COMBOBOX_STYLE,
-                        Weight = 0.6,
-                    }
-                },
-                -- Angle 6
-                ui:HGroup{
-                    ID = "AngleRow6",
-                    Spacing = 10,
-                    StyleSheet = ANGLE_GROUP_STYLE,
-                    ui:ComboBox{
-                        ID = "AngleNumber6",
-                        StyleSheet = COMBOBOX_STYLE,
-                        Weight = 0.4,
-                    },
-                    ui:ComboBox{
-                        ID = "AngleColor6",
-                        StyleSheet = COMBOBOX_STYLE,
-                        Weight = 0.6,
-                    }
-                },
-                -- Angle 7
-                ui:HGroup{
-                    ID = "AngleRow7",
-                    Spacing = 10,
-                    StyleSheet = ANGLE_GROUP_STYLE,
-                    ui:ComboBox{
-                        ID = "AngleNumber7",
-                        StyleSheet = COMBOBOX_STYLE,
-                        Weight = 0.4,
-                    },
-                    ui:ComboBox{
-                        ID = "AngleColor7",
-                        StyleSheet = COMBOBOX_STYLE,
-                        Weight = 0.6,
-                    }
-                },
-                -- Angle 8
-                ui:HGroup{
-                    ID = "AngleRow8",
-                    Spacing = 10,
-                    StyleSheet = ANGLE_GROUP_STYLE,
-                    ui:ComboBox{
-                        ID = "AngleNumber8",
-                        StyleSheet = COMBOBOX_STYLE,
-                        Weight = 0.4,
-                    },
-                    ui:ComboBox{
-                        ID = "AngleColor8",
-                        StyleSheet = COMBOBOX_STYLE,
-                        Weight = 0.6,
-                    }
-                },
-                -- Angle 9
-                ui:HGroup{
-                    ID = "AngleRow9",
-                    Spacing = 10,
-                    StyleSheet = ANGLE_GROUP_STYLE,
-                    ui:ComboBox{
-                        ID = "AngleNumber9",
-                        StyleSheet = COMBOBOX_STYLE,
-                        Weight = 0.4,
-                    },
-                    ui:ComboBox{
-                        ID = "AngleColor9",
-                        StyleSheet = COMBOBOX_STYLE,
-                        Weight = 0.6,
-                    }
-                },
-                -- Angle 10
-                ui:HGroup{
-                    ID = "AngleRow10",
-                    Spacing = 10,
-                    StyleSheet = ANGLE_GROUP_STYLE,
-                    ui:ComboBox{
-                        ID = "AngleNumber10",
-                        StyleSheet = COMBOBOX_STYLE,
-                        Weight = 0.4,
-                    },
-                    ui:ComboBox{
-                        ID = "AngleColor10",
-                        StyleSheet = COMBOBOX_STYLE,
-                        Weight = 0.6,
-                    }
-                },
+                makeAngleRow(1),
+                makeAngleRow(2),
+                makeAngleRow(3),
+                makeAngleRow(4),
+                makeAngleRow(5),
+                makeAngleRow(6),
+                makeAngleRow(7),
+                makeAngleRow(8),
+                makeAngleRow(9),
+                makeAngleRow(10),
             },
         },
-        
+
         ui:VGap(8),
-        
-        -- Colorize button
+
         ui:Button{
             ID = "ColorizeBtn",
             Text = "Colorize",
             StyleSheet = PRIMARY_ACTION_BUTTON_STYLE,
+            Weight = 0.0,
         },
-        
-        -- Status label
+
         ui:Label{
             ID = "StatusLabel",
             StyleSheet = STATUS_LABEL_STYLE,
             Alignment = {AlignCenter = true},
+            Weight = 0.0,
+            MaximumSize = {16777215, 24},
         },
     },
 })
 
 local itm = win:GetItems()
 
--- Populate mode ComboBox
-itm.ModeCombo:AddItems({"Automatic", "Manual", "Individual"})
-itm.ModeCombo.CurrentText = "Manual"
-
--- Function to build angle options list
+-- Returns the combo box option texts (real detected angle names) plus
+-- the matching list of angle keys, in the same order.
 local function buildAngleOptionsList()
-    local foundAngles = getFoundAnglesList()
+    local foundAngles, displayNames = getFoundAnglesList()
+
+    if #foundAngles == 0 then
+        foundAngles, displayNames = buildPlaceholderAngles()
+    end
+
     local angleOptions = {}
-    
-    -- Build list of angle options from found angles (format: "Angle 1", "Angle 2", etc.)
-    for _, angle in ipairs(foundAngles) do
-        table.insert(angleOptions, string.format("Angle %d", angle))
+    for _, key in ipairs(foundAngles) do
+        table.insert(angleOptions, displayNames[key] or key)
     end
-    
-    -- If no angles found, use default range 1-10
-    if #angleOptions == 0 then
-        for i = 1, MAX_DISPLAYED_ANGLES do
-            table.insert(angleOptions, string.format("Angle %d", i))
-        end
-    end
-    
-    return angleOptions
+
+    return angleOptions, foundAngles
 end
 
--- Function to populate angle number ComboBoxes with found angles
-local function populateAngleNumberCombos()
-    local angleOptions = buildAngleOptionsList()
-    
-    -- Populate each angle number ComboBox
+local function updateRowEnabled(rowIndex)
+    local enableBox = itm["AngleEnable" .. rowIndex]
+    local angleNumCombo = itm["AngleNumber" .. rowIndex]
+    local colorCombo = itm["AngleColor" .. rowIndex]
+    local enabled = enableBox and enableBox.Checked
+
+    if angleNumCombo then
+        angleNumCombo.Enabled = enabled
+    end
+    if colorCombo then
+        colorCombo.Enabled = enabled
+    end
+end
+
+local function populateAngleRows()
+    local angleOptions, foundAngleKeys = buildAngleOptionsList()
+    local autoMap = buildAutomaticAngleColorMap()
+
     for rowIndex = 1, MAX_DISPLAYED_ANGLES do
+        local enableBox = itm["AngleEnable" .. rowIndex]
         local angleNumCombo = itm["AngleNumber" .. rowIndex]
+        local colorCombo = itm["AngleColor" .. rowIndex]
+
+        if enableBox then
+            enableBox.Checked = true
+        end
+
         if angleNumCombo then
-            -- Clear existing items
             angleNumCombo:Clear()
-            -- Add "Bypass" option first
-            angleNumCombo:AddItems({"Bypass"})
-            -- Add found angle options
             if #angleOptions > 0 then
                 angleNumCombo:AddItems(angleOptions)
             end
-            
-            -- Set default: use found angle at this row index, or row index if not found
-            local foundAngles = getFoundAnglesList()
-            if rowIndex <= #foundAngles then
-                angleNumCombo.CurrentText = string.format("Angle %d", foundAngles[rowIndex])
-            elseif rowIndex <= #angleOptions then
+
+            if rowIndex <= #angleOptions then
                 angleNumCombo.CurrentText = angleOptions[rowIndex]
-            else
-                angleNumCombo.CurrentText = "Bypass"
             end
         end
-    end
-end
 
--- Function to populate Individual mode ComboBox
-local function populateIndividualCombo()
-    local angleOptions = buildAngleOptionsList()
-    local individualCombo = itm.IndividualAngleCombo
-    
-    if individualCombo then
-        individualCombo:Clear()
-        individualCombo:AddItems({"Bypass"})
-        if #angleOptions > 0 then
-            individualCombo:AddItems(angleOptions)
-            individualCombo.CurrentText = angleOptions[1]  -- Set first angle as default
+        if colorCombo then
+            colorCombo:Clear()
+            colorCombo:AddItems(ALL_COLORS)
+
+            local angleKey = foundAngleKeys[rowIndex]
+            local color = nil
+            if angleKey and autoMap[angleKey] then
+                color = autoMap[angleKey]
+            else
+                color = DEFAULT_ANGLE_COLORS[rowIndex] or ALL_COLORS[1]
+            end
+            colorCombo.CurrentText = color
         end
+
+        updateRowEnabled(rowIndex)
     end
 end
 
--- Populate color ComboBoxes for Manual mode
-for rowIndex = 1, MAX_DISPLAYED_ANGLES do
-    local colorCombo = itm["AngleColor" .. rowIndex]
-    if colorCombo then
-        colorCombo:AddItems(ALL_COLORS)
-        local def = DEFAULT_ANGLE_COLORS[rowIndex] or ALL_COLORS[1]
-        colorCombo.CurrentText = def
-    end
-end
-
--- Populate Individual mode color ComboBox
-if itm.IndividualColorCombo then
-    itm.IndividualColorCombo:AddItems(ALL_COLORS)
-    itm.IndividualColorCombo.CurrentText = ALL_COLORS[1]
-end
-
--- Window sizing (absolute restore to initial height)
+-- Window sizing
 local initialGeometry = win.Geometry
 local BASE_W = initialGeometry[3] or WINDOW_W
 local BASE_H = initialGeometry[4] or WINDOW_H
-local ANGLE_ROW_HEIGHT = 40  -- Approximate height per angle row
+local ANGLE_ROW_HEIGHT = 40
 
 local function set_window_size(w, h)
     local g = win.Geometry
@@ -785,46 +720,30 @@ local function set_window_size(w, h)
     local targetW = math.max(BASE_W, w)
     local targetH = math.max(BASE_H, h)
 
-    -- Set Geometry first (position + size)
     win.Geometry = { x, y, targetW, targetH }
     win:RecalcLayout()
     win:Update()
 
-    -- Some UIManager layouts won't "shrink" reliably after a larger layout (e.g. Manual mode).
-    -- Force a real resize to the target size (double-pass nudge helps on some builds).
     pcall(function() win:Resize({ targetW, targetH + 5 }) end)
     pcall(function() win:Resize({ targetW, targetH }) end)
     win:RecalcLayout()
     win:Update()
 end
 
-local function set_window_height(h)
-    local g = win.Geometry
-    local w = g[3] or BASE_W
-    set_window_size(w, h)
-end
-
--- Function to update angle visibility
 local function update_angle_visibility()
     local foundAngles = getFoundAnglesList()
     local totalAngles = #foundAngles
     local visibleCount = 0
-    
-    -- Update angle number ComboBoxes with current found angles
-    populateAngleNumberCombos()
-    
-    -- Determine how many rows to show
+
+    populateAngleRows()
+
     local rowsToShow = MAX_DISPLAYED_ANGLES
     if totalAngles > 0 and totalAngles <= MAX_DISPLAYED_ANGLES then
-        -- If angles found and ≤ 10, show only that many rows
         rowsToShow = totalAngles
     elseif totalAngles == 0 then
-        -- If no angles found, show all 10 rows for manual configuration
         rowsToShow = MAX_DISPLAYED_ANGLES
     end
-    -- If totalAngles > 10, show all MAX_DISPLAYED_ANGLES rows (user will select in ComboBox)
-    
-    -- Show/hide rows based on calculated count
+
     for rowIndex = 1, MAX_DISPLAYED_ANGLES do
         local angleRow = itm["AngleRow" .. rowIndex]
         if angleRow then
@@ -835,43 +754,30 @@ local function update_angle_visibility()
             end
         end
     end
-    
+
     return visibleCount
 end
 
--- Function to update mode state
-local function update_mode_state()
-    local mode = itm.ModeCombo.CurrentText
-    local isAutomatic = (mode == "Automatic")
-    local isManual = (mode == "Manual")
-    local isIndividual = (mode == "Individual")
-    
-    -- Show/hide appropriate groups
-    itm.IndividualGroup.Hidden = not isIndividual
-    itm.AngleGroup.Hidden = not isManual
-    
-    if isIndividual then
-        -- Individual mode: populate individual combo and set fixed window height
-        populateIndividualCombo()
-        set_window_size(WINDOW_W, 300)  -- Fixed size for individual mode
-    elseif isManual then
-        -- Manual mode: show angle rows
-        local visibleCount = update_angle_visibility()
-        local extraHeight = math.max(100, visibleCount * ANGLE_ROW_HEIGHT + 20)
-        set_window_size(WINDOW_W, WINDOW_H + extraHeight)
-    else
-        -- Automatic mode: fixed compact size (prevents "stretched" layouts after manual)
-        set_window_size(WINDOW_W, WINDOW_H)
-    end
+local function refresh_layout()
+    local visibleCount = update_angle_visibility()
+    local extraHeight = math.max(80, visibleCount * ANGLE_ROW_HEIGHT + 20)
+    set_window_size(WINDOW_W, WINDOW_H + extraHeight)
 end
 
 ----------------------------------------------------------------------
 -- Event handlers
 ----------------------------------------------------------------------
 
-function win.On.ModeCombo.CurrentIndexChanged(ev)
-    update_mode_state()
-end
+function win.On.AngleEnable1.Clicked(ev) updateRowEnabled(1) end
+function win.On.AngleEnable2.Clicked(ev) updateRowEnabled(2) end
+function win.On.AngleEnable3.Clicked(ev) updateRowEnabled(3) end
+function win.On.AngleEnable4.Clicked(ev) updateRowEnabled(4) end
+function win.On.AngleEnable5.Clicked(ev) updateRowEnabled(5) end
+function win.On.AngleEnable6.Clicked(ev) updateRowEnabled(6) end
+function win.On.AngleEnable7.Clicked(ev) updateRowEnabled(7) end
+function win.On.AngleEnable8.Clicked(ev) updateRowEnabled(8) end
+function win.On.AngleEnable9.Clicked(ev) updateRowEnabled(9) end
+function win.On.AngleEnable10.Clicked(ev) updateRowEnabled(10) end
 
 function win.On.ColorizeBtn.Clicked(ev)
     local angleColorMap = buildAngleColorMapFromUI(itm)
@@ -882,14 +788,8 @@ function win.On.MulticamColorWin.Close(ev)
     disp:ExitLoop()
 end
 
--- Populate angle number ComboBoxes with found angles on timeline first
-populateAngleNumberCombos()
-populateIndividualCombo()
+refresh_layout()
 
--- Initialize mode state (starts in Automatic mode)
-update_mode_state()
-
--- Show UI
 win:Show()
 disp:RunLoop()
 win:Hide()
