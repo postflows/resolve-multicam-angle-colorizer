@@ -19,6 +19,10 @@
     - If more than 10 angles are found, pick any angle from the dropdown on a visible row.
 
     Features:
+    - Only Multicam clips are processed. Timeline items whose source is not
+      a Multicam clip (titles, generators, adjustment clips, Fusion comps,
+      overlays, regular media, compound clips) are ignored: they never
+      appear in the angle list and are never colorized.
     - Automatically detects angles from clip names using a layered strategy:
       * "<Multicam clip name> - <Angle name>" - the naming Resolve produces
         when angle naming mode is Angle/Camera/Clip/File. Everything after
@@ -42,7 +46,7 @@
     - Supports up to 16 Resolve clip colors
 
     Author: Sergey Knyazkov (sergey.kniazkov@gmail.com)
-    Version: 1.3
+    Version: 1.4
 
     Notes:
     - This script runs inside DaVinci Resolve (Lua).
@@ -193,11 +197,78 @@ end
 -- Core coloring logic
 ----------------------------------------------------------------------
 
-local function collectAnglesOnTimeline()
-    local anglesFound = {}     -- key -> true
-    local displayNames = {}    -- key -> display text (first one seen wins)
+----------------------------------------------------------------------
+-- Multicam-only filter
+--
+-- Only timeline items whose source (Media Pool item) is a Multicam clip
+-- are considered. Everything else is ignored completely - it is neither
+-- used for angle detection nor colorized:
+--   * titles, generators, adjustment clips, Fusion comps/titles
+--     (these have no Media Pool item at all)
+--   * regular media: video, stills, overlays, music, SFX, etc.
+--     (Media Pool item exists, but its Type is not "Multicam")
+--   * compound clips / nested timelines
+----------------------------------------------------------------------
 
-    -- Scan both video and audio tracks
+-- mediaPoolItemUniqueId -> { isMulticam = bool, typeText = string }
+local mediaItemInfoCache = {}
+-- typeText -> count, for items that were skipped (diagnostics only)
+local skippedTypes = {}
+local warnedNoMulticam = false
+
+local function readMediaItemType(mpi)
+    local parts = {}
+    for _, prop in ipairs({"Type", "Clip Type"}) do
+        local ok, value = pcall(function() return mpi:GetClipProperty(prop) end)
+        if ok and type(value) == "string" and value ~= "" then
+            table.insert(parts, value)
+        end
+    end
+    return table.concat(parts, " / ")
+end
+
+local function typeTextIsMulticam(typeText)
+    local lower = string.lower(typeText or "")
+    -- "Multicam", "Multicam Clip", "Multi-cam", "Multi Cam" ...
+    return lower:find("multi[%s%-_]*cam") ~= nil
+end
+
+-- Returns true if the timeline item is a cut of a Multicam clip.
+local function isMulticamTimelineItem(clip)
+    local okMpi, mpi = pcall(function() return clip:GetMediaPoolItem() end)
+    if not okMpi or not mpi then
+        -- Title / generator / adjustment clip / Fusion comp: not a multicam
+        debugPrint("skip (no media pool item):", clip:GetName())
+        return false
+    end
+
+    local okId, uid = pcall(function() return mpi:GetUniqueId() end)
+    local cacheKey = okId and uid or nil
+
+    local info = cacheKey and mediaItemInfoCache[cacheKey] or nil
+    if not info then
+        local typeText = readMediaItemType(mpi)
+        info = { isMulticam = typeTextIsMulticam(typeText), typeText = typeText }
+        if cacheKey then
+            mediaItemInfoCache[cacheKey] = info
+        end
+    end
+
+    if not info.isMulticam then
+        local label = (info.typeText ~= "" and info.typeText) or "(unknown)"
+        skippedTypes[label] = (skippedTypes[label] or 0) + 1
+        debugPrint("skip (type '" .. label .. "'):", clip:GetName())
+    end
+
+    return info.isMulticam
+end
+
+-- Calls callback(clip) for every multicam timeline item on all video and
+-- audio tracks. Returns the number of multicam items visited.
+local function forEachMulticamItem(callback)
+    local visited = 0
+    skippedTypes = {}
+
     for _, trackType in ipairs({"video", "audio"}) do
         local trackCount = timeline:GetTrackCount(trackType)
 
@@ -205,18 +276,47 @@ local function collectAnglesOnTimeline()
             local clips = timeline:GetItemListInTrack(trackType, trackIndex)
             if clips then
                 for _, clip in ipairs(clips) do
-                    local name = clip:GetName()
-                    local key, display = detectAngle(name)
-                    if key then
-                        anglesFound[key] = true
-                        if not displayNames[key] then
-                            displayNames[key] = display
-                        end
+                    if isMulticamTimelineItem(clip) then
+                        visited = visited + 1
+                        callback(clip)
                     end
                 end
             end
         end
     end
+
+    -- Diagnostics: nothing recognized as multicam, but there is other media.
+    -- Helps to see how Resolve reports the clip type on this setup.
+    if visited == 0 and not warnedNoMulticam then
+        local lines = {}
+        for typeText, count in pairs(skippedTypes) do
+            table.insert(lines, string.format("%s x%d", typeText, count))
+        end
+        if #lines > 0 then
+            table.sort(lines)
+            warnedNoMulticam = true
+            print("[Warning] No multicam clips found on the timeline. Skipped clip types: "
+                .. table.concat(lines, "; "))
+        end
+    end
+
+    return visited
+end
+
+local function collectAnglesOnTimeline()
+    local anglesFound = {}     -- key -> true
+    local displayNames = {}    -- key -> display text (first one seen wins)
+
+    forEachMulticamItem(function(clip)
+        local name = clip:GetName()
+        local key, display = detectAngle(name)
+        if key then
+            anglesFound[key] = true
+            if not displayNames[key] then
+                displayNames[key] = display
+            end
+        end
+    end)
 
     return anglesFound, displayNames
 end
@@ -423,28 +523,18 @@ local function applyColors(angleColorMap, statusLabel)
     -- Print mapping before applying colors (helps debugging complex multicam setups)
     dumpAngleColorMapToConsole(angleColorMap)
 
-    local function colorizeTrackItems(trackType)
-        local trackCount = timeline:GetTrackCount(trackType)
-        for trackIndex = 1, trackCount do
-            local clips = timeline:GetItemListInTrack(trackType, trackIndex)
-            if clips then
-                for _, clip in ipairs(clips) do
-                    local name = clip:GetName()
-                    local angleKey = detectAngle(name)
-                    if angleKey and angleColorMap[angleKey] then
-                    local ok = clip:SetClipColor(angleColorMap[angleKey])
-                    if ok then
-                        coloredCount = coloredCount + 1
-                    end
-                    end
-                end
+    -- Colorize only multicam items (video and audio tracks); titles,
+    -- generators, overlays and any other non-multicam clips are untouched.
+    forEachMulticamItem(function(clip)
+        local name = clip:GetName()
+        local angleKey = detectAngle(name)
+        if angleKey and angleColorMap[angleKey] then
+            local ok = clip:SetClipColor(angleColorMap[angleKey])
+            if ok then
+                coloredCount = coloredCount + 1
             end
         end
-    end
-
-    -- Colorize both video and audio items (when audio items come from multicam as well)
-    colorizeTrackItems("video")
-    colorizeTrackItems("audio")
+    end)
 
     local msg = string.format("Colored %d clips (see Console for mapping)", coloredCount)
     print("[Info]", msg)
@@ -793,4 +883,3 @@ refresh_layout()
 win:Show()
 disp:RunLoop()
 win:Hide()
-
